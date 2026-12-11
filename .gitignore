@@ -4,6 +4,8 @@ __pycache__/
 *$py.class
 *.egg-info/
 .pytest_cache/
+.coverage
+htmlcov/
 .venv/
 venv/
 env/
@@ -14,11 +16,12 @@ backend/data/
 *.sqlite
 *.sqlite3
 *.faiss
+*.npy
 
 # Environment Secrets
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
 
 # Node / Frontend
 node_modules/
@@ -27,8 +30,10 @@ frontend/dist/
 frontend/.vite/
 *.tsbuildinfo
 
-# Logs & OS
+# Logs, Swap & OS
 *.log
+*.swp
+*.swo
 .DS_Store
 Thumbs.db
 .idea/

@@ -23,7 +23,7 @@ const ProtectedRoute: React.FC<{ children: React.ReactNode; requiredRole?: UserR
   children,
   requiredRole,
 }) => {
-  const { token, user, loading } = useAuth();
+  const { user, loading } = useAuth();
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
   if (loading) {
@@ -37,11 +37,11 @@ const ProtectedRoute: React.FC<{ children: React.ReactNode; requiredRole?: UserR
     );
   }
 
-  if (!token) {
+  if (!user) {
     return <Navigate to="/login" replace />;
   }
 
-  if (requiredRole && user && user.role !== requiredRole) {
+  if (requiredRole && user.role !== requiredRole) {
     return <Navigate to="/" replace />;
   }
 

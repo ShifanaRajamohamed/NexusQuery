@@ -12,7 +12,7 @@ import {
   Send,
   Sparkles,
 } from 'lucide-react';
-import { API_BASE_URL, useAuth } from '../context/AuthContext';
+import { API_BASE_URL, refreshSessionOnce } from '../context/AuthContext';
 import { type Citation } from '../types/api';
 
 interface Message {
@@ -26,7 +26,6 @@ interface Message {
 }
 
 export const AIAssistant: React.FC = () => {
-  const { token } = useAuth();
   const location = useLocation();
 
   const [messages, setMessages] = useState<Message[]>([
@@ -65,14 +64,21 @@ export const AIAssistant: React.FC = () => {
       ]);
 
       try {
-        const response = await fetch(`${API_BASE_URL}/api/chat/stream`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token ?? ''}`,
-          },
-          body: JSON.stringify({ query: queryText }),
-        });
+        const sendStreamRequest = () =>
+          fetch(`${API_BASE_URL}/api/chat/stream`, {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ query: queryText }),
+          });
+
+        let response = await sendStreamRequest();
+        if (response.status === 401) {
+          await refreshSessionOnce();
+          response = await sendStreamRequest();
+        }
 
         if (!response.ok) {
           throw new Error(`HTTP Error ${response.status}`);
@@ -157,7 +163,7 @@ export const AIAssistant: React.FC = () => {
         setLoading(false);
       }
     },
-    [token]
+    []
   );
 
   useEffect(() => {

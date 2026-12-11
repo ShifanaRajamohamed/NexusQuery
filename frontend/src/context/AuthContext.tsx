@@ -6,12 +6,11 @@ export const API_BASE_URL = (import.meta.env.VITE_API_URL as string | undefined)
 
 interface AuthContextType {
   user: User | null;
-  token: string | null;
   loading: boolean;
   login: (usernameOrEmail: string, password: string) => Promise<void>;
   register: (username: string, email: string, dept: Department, password: string) => Promise<void>;
   changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
-  logout: () => void;
+  logout: () => Promise<void>;
   api: AxiosInstance;
 }
 
@@ -23,107 +22,105 @@ const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 const apiInstance = axios.create({
   baseURL: API_BASE_URL,
+  withCredentials: true,
 });
+
+let activeRefreshPromise: Promise<void> | null = null;
+
+export async function refreshSessionOnce(): Promise<void> {
+  if (!activeRefreshPromise) {
+    activeRefreshPromise = axios
+      .post(`${API_BASE_URL}/api/auth/refresh`, null, { withCredentials: true })
+      .then(() => undefined)
+      .finally(() => {
+        activeRefreshPromise = null;
+      });
+  }
+  return activeRefreshPromise;
+}
+
+const AUTH_NO_RETRY_PATHS = [
+  '/api/auth/login',
+  '/api/auth/register',
+  '/api/auth/refresh',
+  '/api/auth/logout',
+];
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<User | null>(null);
-  const [token, setToken] = useState<string | null>(() => localStorage.getItem('nexus_token'));
   const [loading, setLoading] = useState<boolean>(true);
 
-  const logout = useCallback(() => {
-    setToken(null);
-    localStorage.removeItem('nexus_token');
-    localStorage.removeItem('nexus_refresh_token');
-    delete apiInstance.defaults.headers.common['Authorization'];
+  const clearClientSession = useCallback(() => {
     setUser(null);
     setLoading(false);
   }, []);
 
+  const logout = useCallback(async () => {
+    try {
+      await axios.post(`${API_BASE_URL}/api/auth/logout`, null, { withCredentials: true });
+    } catch {
+      // Ignore network errors on logout cleanup
+    } finally {
+      clearClientSession();
+    }
+  }, [clearClientSession]);
+
+  const fetchUserProfile = useCallback(async () => {
+    try {
+      const response = await apiInstance.get<User>('/api/auth/me');
+      setUser(response.data);
+    } catch {
+      setUser(null);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
+    // Clean up any legacy localStorage tokens from earlier versions.
+    localStorage.removeItem('nexus_token');
+    localStorage.removeItem('nexus_refresh_token');
+
     const interceptorId = apiInstance.interceptors.response.use(
       (response) => response,
       async (error) => {
         const originalRequest = error.config as RetryableRequestConfig | undefined;
-        if (error.response?.status === 401 && originalRequest && !originalRequest._retry) {
+        const requestUrl = originalRequest?.url ?? '';
+        const shouldSkipRefresh = AUTH_NO_RETRY_PATHS.some((path) => requestUrl.includes(path));
+
+        if (
+          error.response?.status === 401 &&
+          originalRequest &&
+          !originalRequest._retry &&
+          !shouldSkipRefresh
+        ) {
           originalRequest._retry = true;
-          const refreshToken = localStorage.getItem('nexus_refresh_token');
-          if (refreshToken) {
-            try {
-              const res = await axios.post(`${API_BASE_URL}/api/auth/refresh`, {
-                refresh_token: refreshToken,
-              });
-              const newAccess = res.data.access_token as string;
-              const newRefresh = res.data.refresh_token as string | undefined;
-              localStorage.setItem('nexus_token', newAccess);
-              if (newRefresh) {
-                localStorage.setItem('nexus_refresh_token', newRefresh);
-              }
-              setToken(newAccess);
-              originalRequest.headers.set('Authorization', `Bearer ${newAccess}`);
-              return apiInstance(originalRequest);
-            } catch {
-              logout();
-            }
-          } else {
-            logout();
+          try {
+            await refreshSessionOnce();
+            return apiInstance(originalRequest);
+          } catch (refreshError) {
+            clearClientSession();
+            return Promise.reject(refreshError);
           }
         }
         return Promise.reject(error);
       }
     );
 
+    fetchUserProfile();
+
     return () => {
       apiInstance.interceptors.response.eject(interceptorId);
     };
-  }, [logout]);
-
-  useEffect(() => {
-    let active = true;
-    const loadProfile = async () => {
-      if (!token) {
-        delete apiInstance.defaults.headers.common['Authorization'];
-        setUser(null);
-        setLoading(false);
-        return;
-      }
-      localStorage.setItem('nexus_token', token);
-      apiInstance.defaults.headers.common['Authorization'] = `Bearer ${token}`;
-      try {
-        const response = await apiInstance.get<User>('/api/auth/me');
-        if (active) {
-          setUser(response.data);
-        }
-      } catch {
-        if (active) {
-          logout();
-        }
-      } finally {
-        if (active) {
-          setLoading(false);
-        }
-      }
-    };
-
-    loadProfile();
-    return () => {
-      active = false;
-    };
-  }, [token, logout]);
+  }, [fetchUserProfile, clearClientSession]);
 
   const login = async (usernameOrEmail: string, password: string) => {
     try {
-      const response = await apiInstance.post('/api/auth/login', {
+      await apiInstance.post('/api/auth/login', {
         username_or_email: usernameOrEmail,
         password,
       });
-      const accessToken = response.data.access_token as string;
-      const refreshToken = response.data.refresh_token as string | undefined;
-      localStorage.setItem('nexus_token', accessToken);
-      if (refreshToken) {
-        localStorage.setItem('nexus_refresh_token', refreshToken);
-      }
-      apiInstance.defaults.headers.common['Authorization'] = `Bearer ${accessToken}`;
-      setToken(accessToken);
+      await fetchUserProfile();
     } catch (err) {
       throw new Error(extractApiError(err, 'Login failed'));
     }
@@ -154,7 +151,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   return (
-    <AuthContext.Provider value={{ user, token, loading, login, register, changePassword, logout, api: apiInstance }}>
+    <AuthContext.Provider
+      value={{ user, loading, login, register, changePassword, logout, api: apiInstance }}
+    >
       {children}
     </AuthContext.Provider>
   );

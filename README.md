@@ -101,10 +101,9 @@ Think of NexusQuery AI as your organization's **intelligent search brain** — i
 | **Vite** | 5.2 | Ultra-fast build tool and dev server |
 | **Tailwind CSS** | 3.4 | Utility-first CSS framework |
 | **React Router DOM** | 6.22 | Client-side routing with protected routes |
-| **Axios** | 1.6 | HTTP client with JWT interceptors |
-| **Framer Motion** | 11 | Smooth page animations |
-| **Recharts** | 2.12 | Analytics charts and graphs |
-| **Lucide React** | 0.363 | Consistent icon library |
+| **Axios** | 1.6 | HTTP client with `httpOnly` cookie & single-flight refresh |
+| **Recharts** | 2.15 | Analytics charts and graphs |
+| **Lucide React** | 1.81 | Consistent icon library |
 
 ### Infrastructure / DevOps
 
@@ -321,10 +320,11 @@ ReDoc: **`http://localhost:8000/redoc`**
 | Method | Endpoint | Auth | Description |
 |--------|----------|------|-------------|
 | `POST` | `/api/auth/register` | None | Register a new Employee account |
-| `POST` | `/api/auth/login` | None | Login, receive JWT access + refresh token |
-| `POST` | `/api/auth/refresh` | None | Refresh access token using refresh token |
-| `POST` | `/api/auth/change-password` | Bearer | Change current authenticated user's password |
-| `GET` | `/api/auth/me` | Bearer | Get current authenticated user profile |
+| `POST` | `/api/auth/login` | None | Login, set httpOnly auth cookies + return JWT tokens |
+| `POST` | `/api/auth/refresh` | Cookie / Body | Rotate access & refresh tokens |
+| `POST` | `/api/auth/logout` | None | Clear httpOnly auth cookies |
+| `POST` | `/api/auth/change-password` | Cookie / Bearer | Change current authenticated user's password |
+| `GET` | `/api/auth/me` | Cookie / Bearer | Get current authenticated user profile |
 
 **Login Request Body:**
 ```json
@@ -485,11 +485,13 @@ Before running NexusQuery AI, ensure you have:
 
 ### Option A — Local Development
 
-#### Step 1 — Clone the Repository
+#### Step 1 — Clone & Configure Environment
 
 ```bash
-git clone https://github.com/yourorg/nexusquery-ai.git
-cd nexusquery-ai
+git clone https://github.com/ShifanaRajamohamed/NexusQuery.git
+cd NexusQuery
+cp .env.example .env
+# Edit .env and set strong values for JWT_SECRET_KEY, MYSQL_PASSWORD, and DEFAULT_ADMIN_PASSWORD
 ```
 
 #### Step 2 — Backend Setup
@@ -525,7 +527,9 @@ npm ci
 
 ```bash
 # From the project root
-docker-compose up --build
+cp .env.example .env
+# Edit .env with your secrets before starting containers
+docker compose up --build
 ```
 
 This will spin up **3 containers**:
@@ -534,7 +538,7 @@ This will spin up **3 containers**:
 |-----------|-------|------|---------|
 | `nexus_db` | `mysql:8.0` | `3306` | MySQL database |
 | `nexus_backend` | Built from `./backend/Dockerfile` | `8000` | FastAPI API |
-| `nexus_frontend` | Built from `./frontend/Dockerfile` | `3000` | React frontend |
+| `nexus_frontend` | Built from `./frontend/Dockerfile` | `3000` | Nginx + React production bundle |
 
 > The backend waits for MySQL to pass a health check before starting.
 
@@ -542,32 +546,34 @@ This will spin up **3 containers**:
 
 ## 🔧 Environment Variables
 
-All configuration is set via environment variables with sensible defaults for local development.
+All secrets and environment-specific settings are read from `.env` (or container environment variables).
 
 ### Backend (`backend/app/config.py`)
 
-See `.env.example` for the full list of variables:
+See [`.env.example`](.env.example) for the full template:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `APP_ENV` | `development` | `development`, `production`, or `test` |
-| `JWT_SECRET_KEY` | Dev-only placeholder | JWT signing secret (**required >= 32 chars in production**) |
+| `JWT_SECRET_KEY` | Ephemeral in dev | JWT signing secret (**required >= 32 chars in production**) |
 | `CORS_ORIGINS` | `http://localhost:3000,http://localhost:5173` | Comma-separated allowed CORS origins |
+| `COOKIE_SECURE` | `false` (dev) / `true` (prod) | Set `Secure` flag on `httpOnly` auth cookies |
 | `ALLOW_SQLITE_FALLBACK` | `true` (dev) / `false` (prod) | Allow fallback to SQLite if MySQL is unreachable |
 | `DATABASE_URL` | *(empty)* | Optional explicit SQLAlchemy connection URL |
 | `MYSQL_HOST` | `localhost` | MySQL host (`db` in Docker) |
 | `MYSQL_PORT` | `3306` | MySQL port |
 | `MYSQL_USER` | `nexus_user` | MySQL username |
-| `MYSQL_PASSWORD` | `nexus_password` | MySQL password |
+| `MYSQL_PASSWORD` | *(required in prod)* | MySQL password |
 | `MYSQL_DB` | `nexusquery_db` | MySQL database name |
 | `EMBEDDING_MODEL_NAME` | `all-MiniLM-L6-v2` | HuggingFace embedding model |
 | `CHUNK_SIZE` | `500` | Text chunk size in characters |
 | `CHUNK_OVERLAP` | `100` | Overlap between consecutive chunks |
 | `OPENAI_API_KEY` | *(empty)* | Optional — enables OpenAI GPT synthesis |
 | `OPENAI_MODEL` | `gpt-4o-mini` | OpenAI model used when `OPENAI_API_KEY` is set |
-| `BOOTSTRAP_ADMIN` | `true` | Create default admin user on first startup if missing |
+| `BOOTSTRAP_ADMIN` | `true` (dev) / `false` (prod) | Create default admin user on first startup if missing |
 | `DEFAULT_ADMIN_EMAIL` | `admin@nexusquery.ai` | Bootstrap admin email |
-| `DEFAULT_ADMIN_PASSWORD` | `admin123` | Bootstrap admin password |
+| `DEFAULT_ADMIN_PASSWORD` | Ephemeral in dev | Bootstrap admin password (**required if `BOOTSTRAP_ADMIN=true` in prod**) |
+| `VITE_DEV_PROXY_TARGET` | `http://localhost:8000` | Vite dev server proxy target for `/api` and `/health` |
 
 ---
 
@@ -605,25 +611,16 @@ npm run build
 
 ```bash
 cd backend
+pytest -v
+# Or against a running server:
 python verify_backend.py
 ```
 
-This script tests all API endpoints and verifies the AI pipeline is operational.
-
 ---
 
-## 🔑 Default Credentials
+## 🔑 Bootstrap Admin Account
 
-The backend **automatically creates a default Admin user** on first launch:
-
-| Field | Value |
-|-------|-------|
-| Email | `admin@nexusquery.ai` |
-| Password | `admin123` |
-| Role | Admin |
-| Department | Engineering |
-
-> ⚠️ **Security Warning:** Change the default admin password and `JWT_SECRET_KEY` before any production deployment.
+When `BOOTSTRAP_ADMIN=true`, the backend creates an initial Admin account on first launch using `DEFAULT_ADMIN_EMAIL` (`admin@nexusquery.ai`) and `DEFAULT_ADMIN_PASSWORD` from `.env`. Set a strong `DEFAULT_ADMIN_PASSWORD` in `.env` before starting in production.
 
 ---
 
@@ -686,44 +683,41 @@ If `sentence-transformers` fails to load, the pipeline switches to a **determini
 
 ## 👥 Role-Based Access Control
 
-NexusQuery implements a **3-tier RBAC** system:
+NexusQuery implements a **3-tier RBAC** system enforced at both API dependencies and frontend route guards:
 
-| Role | Permissions |
-|------|-------------|
-| **Employee** | Search, query AI, upload documents, view feed, contribute |
-| **Team Lead** | Everything above + view department analytics |
-| **Admin** | Everything above + manage users, review contributions, access Admin Console, view all audit logs |
+| Operation | Employee | Team Lead | Admin |
+|-----------|:--------:|:---------:|:-----:|
+| Search & Query AI Assistant | ✅ | ✅ | ✅ |
+| Upload Documents & URLs | ✅ | ✅ | ✅ |
+| Connect Git Repositories & Wikis | ✅ | ✅ | ✅ |
+| Post, Comment, Vote & Bookmark in Feed | ✅ | ✅ | ✅ |
+| Submit Content for Review | ✅ | ✅ | ✅ |
+| Review & Approve Contributions | ❌ | ✅ | ✅ |
+| View System Audit Logs | ❌ | ❌ | ✅ |
+| Modify User Roles, Status & Reset Passwords | ❌ | ❌ | ✅ |
+| Trigger System-Wide FAISS Reindex | ❌ | ❌ | ✅ |
 
-Roles are enforced:
-- **Backend**: FastAPI dependency injection (`get_current_active_user`, role checks in routers)
-- **Frontend**: `ProtectedRoute` component redirects unauthorized users
+Document-level permissions (`Public`, `Department`, `Admin`) are enforced on both Knowledge Hub listing and hybrid RAG search retrieval.
 
 ---
 
 ## 🔧 Troubleshooting
 
-### `npm install` fails with peer dependency errors
-```bash
-npm install --legacy-peer-deps
-```
+### Backend fails to start in production
+Ensure `.env` defines `JWT_SECRET_KEY` (≥ 32 chars), `MYSQL_PASSWORD` (unless `DATABASE_URL` is set), and `DEFAULT_ADMIN_PASSWORD` when `BOOTSTRAP_ADMIN=true`. In `APP_ENV=development`, the backend automatically falls back to SQLite at `backend/data/nexusquery.db` if MySQL is unavailable.
 
-### Backend fails to start — database error
-The backend automatically falls back to SQLite. Ensure the `backend/data/` directory is writable. Check `backend/data/nexusquery.db` exists after first launch.
-
-### `sentence-transformers` import error
-The pipeline includes a fallback mock embedding generator. The system will still function for basic RAG queries. To fix:
-```bash
-pip install --upgrade sentence-transformers transformers huggingface_hub
-```
+### `sentence-transformers` or `faiss-cpu` unavailable
+The pipeline automatically falls back to deterministic hash embeddings (`zlib.crc32`) and a pure-NumPy L2-normalized cosine vector index so the system remains operational on restricted hosts or offline environments.
 
 ### FAISS `libgomp` error on Linux
 ```bash
 apt-get install libgomp1
 ```
 
-### Frontend build fails — TypeScript errors
-TypeScript strict mode for `noUnusedLocals` and `noUnusedParameters` is disabled in `tsconfig.app.json` for build compatibility. Run:
+### Frontend TypeScript & Production Build
+Strict TypeScript (`strict`, `noUnusedLocals`, `noUnusedParameters`) is enabled in `frontend/tsconfig.app.json`. Run:
 ```bash
+cd frontend
 npm run build
 ```
 

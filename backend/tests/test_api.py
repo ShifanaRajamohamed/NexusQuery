@@ -203,3 +203,52 @@ def test_git_and_wiki_demo_connectors_and_traversal_guard(client: TestClient):
         json={"title": "Demo Wiki", "type": "Wiki", "source_url": "demo://wiki"},
     )
     assert wiki_res.status_code == 201, wiki_res.text
+
+
+def test_httponly_cookie_auth_and_rejects_query_refresh():
+    with TestClient(app) as cookie_client:
+        login_res = cookie_client.post(
+            "/api/auth/login",
+            json={"username_or_email": "admin@nexusquery.ai", "password": "admin123"},
+        )
+        assert login_res.status_code == 200
+        assert "nexus_access_token" in cookie_client.cookies
+        assert "nexus_refresh_token" in cookie_client.cookies
+
+        me_res = cookie_client.get("/api/auth/me")
+        assert me_res.status_code == 200
+        assert me_res.json()["email"] == "admin@nexusquery.ai"
+
+        refresh_res = cookie_client.post("/api/auth/refresh")
+        assert refresh_res.status_code == 200
+
+        logout_res = cookie_client.post("/api/auth/logout")
+        assert logout_res.status_code == 200
+
+        after_logout = cookie_client.get("/api/auth/me")
+        assert after_logout.status_code == 401
+
+    with TestClient(app) as anon_client:
+        # Refresh token must not be accepted via URL query parameter.
+        bad_refresh = anon_client.post("/api/auth/refresh?refresh_token=some-token")
+        assert bad_refresh.status_code == 401
+
+        # Legacy unauthenticated password reset endpoint must not exist.
+        removed_reset = anon_client.post(
+            "/api/auth/reset-password",
+            json={"email": "admin@nexusquery.ai", "new_password": "hacked"},
+        )
+        assert removed_reset.status_code == 404
+
+        # Invalid department must fail schema validation.
+        bad_dept = anon_client.post(
+            "/api/auth/register",
+            json={
+                "username": "bad_dept_user",
+                "email": "baddept@nexusquery.ai",
+                "password": "password123",
+                "department": "Executive",
+            },
+        )
+        assert bad_dept.status_code == 422
+

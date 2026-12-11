@@ -3,11 +3,13 @@ services:
     image: mysql:8.0
     container_name: nexus_db
     restart: unless-stopped
+    env_file:
+      - .env
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-nexus_root_dev_pw}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
       MYSQL_DATABASE: ${MYSQL_DB:-nexusquery_db}
       MYSQL_USER: ${MYSQL_USER:-nexus_user}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-nexus_dev_pw}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
     ports:
       - "3306:3306"
     volumes:
@@ -25,6 +27,8 @@ services:
       dockerfile: Dockerfile
     container_name: nexus_backend
     restart: unless-stopped
+    env_file:
+      - .env
     ports:
       - "8000:8000"
     environment:
@@ -33,16 +37,17 @@ services:
       MYSQL_HOST: db
       MYSQL_PORT: 3306
       MYSQL_USER: ${MYSQL_USER:-nexus_user}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-nexus_dev_pw}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
       MYSQL_DB: ${MYSQL_DB:-nexusquery_db}
-      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-nexus-dev-only-secret-change-in-production-32chars}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY in .env}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://localhost:5173}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
       EMBEDDING_MODEL_NAME: ${EMBEDDING_MODEL_NAME:-all-MiniLM-L6-v2}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
       BOOTSTRAP_ADMIN: ${BOOTSTRAP_ADMIN:-true}
       DEFAULT_ADMIN_EMAIL: ${DEFAULT_ADMIN_EMAIL:-admin@nexusquery.ai}
-      DEFAULT_ADMIN_PASSWORD: ${DEFAULT_ADMIN_PASSWORD:-admin123}
+      DEFAULT_ADMIN_PASSWORD: ${DEFAULT_ADMIN_PASSWORD:?Set DEFAULT_ADMIN_PASSWORD in .env}
     volumes:
       - backend_data:/app/data
     depends_on:

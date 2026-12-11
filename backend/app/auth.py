@@ -1,21 +1,28 @@
 import datetime
-from typing import List, Optional
+from collections import defaultdict, deque
+import threading
+import time
+from typing import Deque, Dict, List, Optional
 
 import bcrypt
 import jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
 
 from app.config import (
     ACCESS_TOKEN_EXPIRE_MINUTES,
     ALGORITHM,
+    APP_ENV,
     REFRESH_TOKEN_EXPIRE_DAYS,
     SECRET_KEY,
 )
 from app.database import get_db
 from app.models import User
 from app.schemas import TokenData
+
+ACCESS_COOKIE_NAME = "nexus_access_token"
+REFRESH_COOKIE_NAME = "nexus_refresh_token"
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=False)
 
@@ -69,9 +76,11 @@ def decode_token(token: str, expected_type: str) -> TokenData:
 
 
 def get_current_user(
-    token: Optional[str] = Depends(oauth2_scheme),
+    request: Request,
+    bearer_token: Optional[str] = Depends(oauth2_scheme),
     db: Session = Depends(get_db),
 ) -> User:
+    token = bearer_token or request.cookies.get(ACCESS_COOKIE_NAME)
     if not token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -108,6 +117,34 @@ class RoleChecker:
         return current_user
 
 
+class RateLimiter:
+    """Thread-safe in-memory sliding-window rate limiter per client IP."""
+
+    def __init__(self, max_requests: int = 30, window_seconds: int = 60) -> None:
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self._hits: Dict[str, Deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def __call__(self, request: Request) -> None:
+        if APP_ENV == "test":
+            return
+        client_ip = request.client.host if request.client else "unknown"
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            bucket = self._hits[client_ip]
+            while bucket and bucket[0] < cutoff:
+                bucket.popleft()
+            if len(bucket) >= self.max_requests:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Too many authentication attempts. Please try again shortly.",
+                )
+            bucket.append(now)
+
+
 require_employee = RoleChecker(["Employee", "Team Lead", "Admin"])
 require_team_lead = RoleChecker(["Team Lead", "Admin"])
 require_admin = RoleChecker(["Admin"])
+auth_rate_limit = RateLimiter(max_requests=30, window_seconds=60)
