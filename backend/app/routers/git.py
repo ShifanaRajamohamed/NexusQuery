@@ -1,93 +1,97 @@
-import os
-import json
 import logging
+import os
+from pathlib import Path
 from typing import List
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, status
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
-from app.database import get_db
-from app.models import GitRepository, User, AuditLog
-from app.schemas import GitRepositoryCreate, GitRepositoryOut
 from app.auth import get_current_active_user
-from app.gitquery import clone_and_index_repository, IGNORE_DIRS
 from app.config import DATA_DIR
+from app.database import get_db
+from app.gitquery import IGNORE_DIRS, clone_and_index_repository
+from app.models import AuditLog, GitRepository, User
+from app.pipeline import validate_external_url
+from app.schemas import GitRepositoryCreate, GitRepositoryOut
 
 router = APIRouter(prefix="/api/git", tags=["git"])
 logger = logging.getLogger(__name__)
+
 
 @router.post("/connect", response_model=GitRepositoryOut, status_code=status.HTTP_201_CREATED)
 def connect_repository(
     repo_in: GitRepositoryCreate,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_active_user)
+    current_user: User = Depends(get_current_active_user),
 ):
-    # Check if duplicate clone URL
-    existing = db.query(GitRepository).filter(GitRepository.clone_url == repo_in.clone_url).first()
+    try:
+        validated_url = validate_external_url(repo_in.clone_url, allow_demo=True, allow_git_ssh=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    existing = db.query(GitRepository).filter(GitRepository.clone_url == validated_url).first()
     if existing:
         raise HTTPException(status_code=400, detail="Repository already connected")
 
     repo = GitRepository(
-        name=repo_in.name,
-        clone_url=repo_in.clone_url,
+        name=repo_in.name.strip(),
+        clone_url=validated_url,
         status="Pending",
-        owner_id=current_user.id
+        owner_id=current_user.id,
     )
     db.add(repo)
     db.commit()
     db.refresh(repo)
 
-    # Log action
-    audit = AuditLog(
-        user_id=current_user.id,
-        action="GIT_CONNECT",
-        target_type="git",
-        target_id=repo.id,
-        details=f"Connected Git Repository: {repo_in.name}"
+    db.add(
+        AuditLog(
+            user_id=current_user.id,
+            action="GIT_CONNECT",
+            target_type="git",
+            target_id=repo.id,
+            details=f"Connected Git Repository: {repo.name}",
+        )
     )
-    db.add(audit)
     db.commit()
 
-    # Trigger background task
-    background_tasks.add_task(clone_and_index_repository, repo.id, db)
-
+    background_tasks.add_task(clone_and_index_repository, repo.id)
     return repo
+
 
 @router.get("/list", response_model=List[GitRepositoryOut])
 def list_repositories(db: Session = Depends(get_db), current_user: User = Depends(get_current_active_user)):
-    return db.query(GitRepository).all()
+    return db.query(GitRepository).order_by(GitRepository.created_at.desc()).all()
+
 
 @router.post("/{repo_id}/sync")
 def sync_repository(
     repo_id: int,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_active_user)
+    current_user: User = Depends(get_current_active_user),
 ):
     repo = db.query(GitRepository).filter(GitRepository.id == repo_id).first()
     if not repo:
         raise HTTPException(status_code=404, detail="Repository not found")
 
     repo.status = "Pending"
+    repo.error_message = None
     db.commit()
 
-    # Trigger background task
-    background_tasks.add_task(clone_and_index_repository, repo.id, db)
-
+    background_tasks.add_task(clone_and_index_repository, repo.id)
     return {"message": "Syncing triggered in background."}
 
+
 def build_tree_node(dir_path: str, root_path: str) -> dict:
-    """Builds a JSON directory tree node recursively."""
     name = os.path.basename(dir_path)
-    relative_path = os.path.relpath(dir_path, root_path)
-    
+    relative_path = os.path.relpath(dir_path, root_path).replace("\\", "/")
     node = {
         "name": name,
-        "path": relative_path.replace("\\", "/"),
+        "path": relative_path,
         "type": "directory",
-        "children": []
+        "children": [],
     }
-    
     try:
         for entry in os.scandir(dir_path):
             if entry.name in IGNORE_DIRS:
@@ -95,23 +99,25 @@ def build_tree_node(dir_path: str, root_path: str) -> dict:
             if entry.is_dir():
                 node["children"].append(build_tree_node(entry.path, root_path))
             elif entry.is_file():
-                node["children"].append({
-                    "name": entry.name,
-                    "path": os.path.relpath(entry.path, root_path).replace("\\", "/"),
-                    "type": "file"
-                })
-    except Exception as e:
-        logger.error(f"Error reading directory {dir_path}: {e}")
-        
-    # Sort children: directories first, then files alphabetically
+                node["children"].append(
+                    {
+                        "name": entry.name,
+                        "path": os.path.relpath(entry.path, root_path).replace("\\", "/"),
+                        "type": "file",
+                    }
+                )
+    except OSError as exc:
+        logger.error("Error reading directory %s: %s", dir_path, exc)
+
     node["children"].sort(key=lambda x: (x["type"] != "directory", x["name"].lower()))
     return node
+
 
 @router.get("/{repo_id}/tree")
 def get_repository_tree(
     repo_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_active_user)
+    current_user: User = Depends(get_current_active_user),
 ):
     repo = db.query(GitRepository).filter(GitRepository.id == repo_id).first()
     if not repo:
@@ -125,53 +131,49 @@ def get_repository_tree(
         raise HTTPException(status_code=404, detail="Repository directory not found on disk")
 
     tree = []
-    try:
-        for entry in os.scandir(str(repo_dir)):
-            if entry.name in IGNORE_DIRS:
-                continue
-            if entry.is_dir():
-                tree.append(build_tree_node(entry.path, str(repo_dir)))
-            elif entry.is_file():
-                tree.append({
+    for entry in os.scandir(str(repo_dir)):
+        if entry.name in IGNORE_DIRS:
+            continue
+        if entry.is_dir():
+            tree.append(build_tree_node(entry.path, str(repo_dir)))
+        elif entry.is_file():
+            tree.append(
+                {
                     "name": entry.name,
                     "path": os.path.relpath(entry.path, str(repo_dir)).replace("\\", "/"),
-                    "type": "file"
-                })
-        tree.sort(key=lambda x: (x["type"] != "directory", x["name"].lower()))
-        return tree
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to read file tree: {e}")
+                    "type": "file",
+                }
+            )
+    tree.sort(key=lambda x: (x["type"] != "directory", x["name"].lower()))
+    return tree
+
 
 @router.get("/{repo_id}/file")
 def get_repository_file(
     repo_id: int,
     path: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_active_user)
+    current_user: User = Depends(get_current_active_user),
 ):
     repo = db.query(GitRepository).filter(GitRepository.id == repo_id).first()
     if not repo:
         raise HTTPException(status_code=404, detail="Repository not found")
 
-    repo_dir = DATA_DIR / "git_clones" / str(repo.id)
-    file_path = repo_dir / path
+    repo_dir = (DATA_DIR / "git_clones" / str(repo.id)).resolve()
+    resolved_path = (repo_dir / path).resolve()
 
-    # Directory traversal safety check
-    resolved_path = os.path.abspath(str(file_path))
-    resolved_repo_dir = os.path.abspath(str(repo_dir))
-    if not resolved_path.startswith(resolved_repo_dir):
+    if not resolved_path.is_relative_to(repo_dir):
         raise HTTPException(status_code=403, detail="Directory traversal attempt detected")
 
-    if not os.path.exists(resolved_path) or os.path.isdir(resolved_path):
+    if not resolved_path.exists() or resolved_path.is_dir():
         raise HTTPException(status_code=404, detail="File not found")
 
     try:
-        with open(resolved_path, "r", encoding="utf-8", errors="ignore") as f:
-            content = f.read()
+        content = resolved_path.read_text(encoding="utf-8", errors="ignore")
         return {
-            "name": os.path.basename(resolved_path),
+            "name": resolved_path.name,
             "path": path,
-            "content": content
+            "content": content,
         }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to read file: {e}")
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to read file: {exc}")

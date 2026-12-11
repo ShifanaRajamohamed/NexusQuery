@@ -1,113 +1,121 @@
-from datetime import timedelta
-from fastapi import APIRouter, Depends, HTTPException, status
+from typing import Optional
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
+from app.auth import (
+    create_access_token,
+    create_refresh_token,
+    decode_token,
+    get_current_active_user,
+    get_password_hash,
+    verify_password,
+)
 from app.database import get_db
-from app.models import User, AuditLog
-from app.schemas import UserRegister, UserLogin, Token, UserOut, PasswordReset
-from app.auth import get_password_hash, verify_password, create_access_token, create_refresh_token, get_current_active_user
-from app.config import ACCESS_TOKEN_EXPIRE_MINUTES
+from app.models import AuditLog, User
+from app.schemas import ChangePassword, RefreshTokenRequest, Token, UserLogin, UserOut, UserRegister
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
+
 @router.post("/register", response_model=UserOut, status_code=status.HTTP_201_CREATED)
 def register(user_in: UserRegister, db: Session = Depends(get_db)):
-    # Check if email exists
-    if db.query(User).filter(User.email == user_in.email).first():
+    username = user_in.username.strip()
+    email = user_in.email.strip().lower()
+
+    if len(username) < 3:
+        raise HTTPException(status_code=400, detail="Username must be at least 3 characters")
+
+    if db.query(User).filter(User.email == email).first():
         raise HTTPException(status_code=400, detail="Email already registered")
-    
-    # Check if username exists
-    if db.query(User).filter(User.username == user_in.username).first():
+
+    if db.query(User).filter(User.username == username).first():
         raise HTTPException(status_code=400, detail="Username already taken")
 
-    hashed_pw = get_password_hash(user_in.password)
+    # Public self-registration always assigns the least-privileged Employee role.
     user = User(
-        username=user_in.username,
-        email=user_in.email,
-        hashed_password=hashed_pw,
-        role=user_in.role,
-        department=user_in.department
+        username=username,
+        email=email,
+        hashed_password=get_password_hash(user_in.password),
+        role="Employee",
+        department=user_in.department,
+        is_active=True,
     )
     db.add(user)
     db.commit()
     db.refresh(user)
 
-    # Log action
-    log = AuditLog(user_id=user.id, action="USER_REGISTER", details=f"Registered username {user.username}")
-    db.add(log)
+    db.add(AuditLog(user_id=user.id, action="USER_REGISTER", details=f"Registered username {user.username}"))
     db.commit()
-
     return user
+
 
 @router.post("/login", response_model=Token)
 def login(login_in: UserLogin, db: Session = Depends(get_db)):
-    user = db.query(User).filter(
-        (User.username == login_in.username_or_email) | 
-        (User.email == login_in.username_or_email)
-    ).first()
+    identifier = login_in.username_or_email.strip()
+    user = (
+        db.query(User)
+        .filter((User.username == identifier) | (User.email == identifier.lower()))
+        .first()
+    )
 
     if not user or not verify_password(login_in.password, user.hashed_password):
-        raise HTTPException(status_code=401, detail="Invalid username or password")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid username or password")
 
     if not user.is_active:
-        raise HTTPException(status_code=400, detail="Account is deactivated")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is deactivated")
 
-    # Generate JWT
     access_token = create_access_token(data={"sub": str(user.id), "role": user.role})
     refresh_token = create_refresh_token(data={"sub": str(user.id)})
 
-    # Log login
-    log = AuditLog(user_id=user.id, action="USER_LOGIN", details=f"Logged in from API")
-    db.add(log)
+    db.add(AuditLog(user_id=user.id, action="USER_LOGIN", details="Logged in via API"))
     db.commit()
 
     return {
         "access_token": access_token,
         "refresh_token": refresh_token,
-        "token_type": "bearer"
+        "token_type": "bearer",
     }
+
 
 @router.post("/refresh", response_model=Token)
-def refresh_token(refresh_token: str, db: Session = Depends(get_db)):
-    from jose import jwt, JWTError
-    from app.config import SECRET_KEY, ALGORITHM
-    
-    try:
-        payload = jwt.decode(refresh_token, SECRET_KEY, algorithms=[ALGORITHM])
-        user_id = payload.get("sub")
-        token_type = payload.get("type")
-        if not user_id or token_type != "refresh":
-            raise HTTPException(status_code=401, detail="Invalid refresh token")
-    except JWTError:
-        raise HTTPException(status_code=401, detail="Invalid refresh token")
+def refresh_access_token(
+    refresh_token_query: Optional[str] = Query(default=None, alias="refresh_token"),
+    body: Optional[RefreshTokenRequest] = Body(default=None),
+    db: Session = Depends(get_db),
+):
+    raw_token = body.refresh_token if body is not None else refresh_token_query
+    if not raw_token:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Refresh token is required")
 
-    user = db.query(User).filter(User.id == int(user_id)).first()
+    token_data = decode_token(raw_token, expected_type="refresh")
+    user = db.query(User).filter(User.id == token_data.user_id).first()
     if not user or not user.is_active:
-        raise HTTPException(status_code=401, detail="User not found or inactive")
-
-    new_access = create_access_token(data={"sub": str(user.id), "role": user.role})
-    new_refresh = create_refresh_token(data={"sub": str(user.id)})
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found or inactive")
 
     return {
-        "access_token": new_access,
-        "refresh_token": new_refresh,
-        "token_type": "bearer"
+        "access_token": create_access_token(data={"sub": str(user.id), "role": user.role}),
+        "refresh_token": create_refresh_token(data={"sub": str(user.id)}),
+        "token_type": "bearer",
     }
 
-@router.post("/reset-password")
-def reset_password(reset_in: PasswordReset, db: Session = Depends(get_db)):
-    user = db.query(User).filter(User.email == reset_in.email).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="User with this email not found")
 
-    user.hashed_password = get_password_hash(reset_in.new_password)
+@router.post("/change-password")
+def change_password(
+    payload: ChangePassword,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    if not verify_password(payload.current_password, current_user.hashed_password):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Current password is incorrect")
+
+    if payload.current_password == payload.new_password:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="New password must differ from current password")
+
+    current_user.hashed_password = get_password_hash(payload.new_password)
+    db.add(AuditLog(user_id=current_user.id, action="PASSWORD_CHANGE", details="User changed own password"))
     db.commit()
-
-    log = AuditLog(user_id=user.id, action="PASSWORD_RESET", details="Reset password")
-    db.add(log)
-    db.commit()
-
     return {"message": "Password updated successfully"}
+
 
 @router.get("/me", response_model=UserOut)
 def get_me(current_user: User = Depends(get_current_active_user)):

@@ -1,57 +1,73 @@
-version: '3.8'
-
 services:
   db:
     image: mysql:8.0
     container_name: nexus_db
-    restart: always
+    restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: root_password
-      MYSQL_DATABASE: nexusquery_db
-      MYSQL_USER: nexus_user
-      MYSQL_PASSWORD: nexus_password
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-nexus_root_dev_pw}
+      MYSQL_DATABASE: ${MYSQL_DB:-nexusquery_db}
+      MYSQL_USER: ${MYSQL_USER:-nexus_user}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-nexus_dev_pw}
     ports:
       - "3306:3306"
     volumes:
       - mysql_data:/var/lib/mysql
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "nexus_user", "-pnexus_password"]
-      interval: 5s
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -u$$MYSQL_USER -p$$MYSQL_PASSWORD"]
+      interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 20s
 
   backend:
     build:
       context: ./backend
       dockerfile: Dockerfile
     container_name: nexus_backend
-    restart: always
+    restart: unless-stopped
     ports:
       - "8000:8000"
     environment:
-      - MYSQL_HOST=db
-      - MYSQL_PORT=3306
-      - MYSQL_USER=nexus_user
-      - MYSQL_PASSWORD=nexus_password
-      - MYSQL_DB=nexusquery_db
-      - JWT_SECRET_KEY=nexus-query-ai-super-secret-key-1234567890-qwertyuiop
-      - EMBEDDING_MODEL_NAME=all-MiniLM-L6-v2
+      APP_ENV: ${APP_ENV:-production}
+      ALLOW_SQLITE_FALLBACK: ${ALLOW_SQLITE_FALLBACK:-false}
+      MYSQL_HOST: db
+      MYSQL_PORT: 3306
+      MYSQL_USER: ${MYSQL_USER:-nexus_user}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-nexus_dev_pw}
+      MYSQL_DB: ${MYSQL_DB:-nexusquery_db}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-nexus-dev-only-secret-change-in-production-32chars}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://localhost:5173}
+      EMBEDDING_MODEL_NAME: ${EMBEDDING_MODEL_NAME:-all-MiniLM-L6-v2}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      BOOTSTRAP_ADMIN: ${BOOTSTRAP_ADMIN:-true}
+      DEFAULT_ADMIN_EMAIL: ${DEFAULT_ADMIN_EMAIL:-admin@nexusquery.ai}
+      DEFAULT_ADMIN_PASSWORD: ${DEFAULT_ADMIN_PASSWORD:-admin123}
     volumes:
       - backend_data:/app/data
     depends_on:
       db:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
 
   frontend:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+      args:
+        VITE_API_URL: ""
     container_name: nexus_frontend
-    restart: always
+    restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "3000:80"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
 
 volumes:
   mysql_data:

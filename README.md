@@ -184,65 +184,76 @@ Embed Query (MiniLM-L6-v2, dim=384)
 
 ```
 NexusQuery/
-├── docker-compose.yml          # Full stack orchestration
+├── .env.example                # Environment variable template
+├── .gitignore                  # Excludes runtime DB, FAISS index, cache, node_modules
+├── docker-compose.yml          # Full stack orchestration (MySQL + Backend + Nginx Frontend)
 │
 ├── backend/
-│   ├── Dockerfile              # Python 3.12 slim image
-│   ├── requirements.txt        # Python dependencies
-│   ├── verify_backend.py       # Health check & verification script
+│   ├── Dockerfile              # Non-root Python 3.12 slim image
+│   ├── .dockerignore
+│   ├── requirements.txt        # Production Python dependencies
+│   ├── requirements-dev.txt    # Dev & pytest test dependencies
+│   ├── verify_backend.py       # Live API validation script
+│   ├── tests/
+│   │   └── test_api.py         # Automated pytest API & RBAC test suite
 │   └── app/
-│       ├── main.py             # FastAPI app entry point, CORS, router registration
-│       ├── config.py           # All environment settings (JWT, DB, AI model)
-│       ├── database.py         # SQLAlchemy engine, session factory, DB fallback
-│       ├── models.py           # All SQLAlchemy ORM models (10 tables)
-│       ├── schemas.py          # Pydantic request/response schemas
-│       ├── auth.py             # bcrypt hashing, JWT creation & verification
-│       ├── pipeline.py         # AI ingestion: chunk → embed → FAISS index
-│       ├── search.py           # Hybrid search: FAISS + BM25 + rank fusion
-│       ├── gitquery.py         # GitHub repo cloning and code file indexing
-│       ├── wikiquery.py        # Confluence/Wiki HTML scraping and indexing
+│       ├── main.py             # FastAPI app, lifespan init, CORS, /health, router registration
+│       ├── config.py           # Typed environment settings (JWT, DB, AI model, uploads)
+│       ├── database.py         # SQLAlchemy engine, MySQL/SQLite config, schema migrations
+│       ├── models.py           # SQLAlchemy ORM models (13 tables)
+│       ├── schemas.py          # Pydantic v2 request/response schemas
+│       ├── auth.py             # bcrypt hashing, PyJWT token creation & RBAC dependencies
+│       ├── pipeline.py         # Thread-safe FAISS index, URL validation, chunking & DataBloom
+│       ├── search.py           # Permission-aware hybrid search: FAISS + BM25 + RRF + RAG
+│       ├── gitquery.py         # Git cloning and code-aware indexing
+│       ├── wikiquery.py        # Wiki/Confluence HTML scraping and indexing
 │       └── routers/
-│           ├── auth.py         # POST /register, /login, /refresh, /reset-password, GET /me
-│           ├── dashboard.py    # GET /metrics, /activity
-│           ├── knowledge.py    # POST /upload, /add-url; GET /search, /list, DELETE /delete
-│           ├── git.py          # POST /add-repo; GET /list, /query
-│           ├── wiki.py         # POST /add-source; GET /list, /query
-│           ├── chat.py         # POST /query (SSE streaming RAG)
-│           ├── contribute.py   # POST /submit; GET /pending; PATCH /review
-│           ├── feed.py         # CRUD for posts, upvotes, bookmarks, comments
-│           ├── notifications.py# GET /list; PATCH /mark-read
-│           ├── analytics.py    # GET /overview, /trends, /coverage-gaps
-│           └── admin.py        # User management, deactivation, audit logs
+│           ├── auth.py         # POST /register, /login, /refresh, /change-password, GET /me
+│           ├── dashboard.py    # GET /metrics, /system-status
+│           ├── knowledge.py    # POST /upload, /index-url; GET /list, /{id}/chunks; DELETE /{id}
+│           ├── git.py          # POST /connect, /{id}/sync; GET /list, /{id}/tree, /{id}/file
+│           ├── wiki.py         # POST /connect, /{id}/sync; GET /list
+│           ├── chat.py         # POST /query, /stream (SSE streaming RAG)
+│           ├── contribute.py   # POST /submit, /{id}/review; GET /list
+│           ├── feed.py         # Posts, votes, persisted bookmarks, comments
+│           ├── notifications.py# GET /list; POST /{id}/read, /read-all
+│           ├── analytics.py    # GET /summary, /searches-over-time
+│           └── admin.py        # Users, roles, status, password reset, audit logs, reindex
 │
 └── frontend/
-    ├── Dockerfile              # Node 22 Alpine image
+    ├── Dockerfile              # Multi-stage Node 22 build + Nginx 1.27 static/proxy server
+    ├── nginx.conf              # SPA routing & /api reverse proxy (SSE-ready)
+    ├── .dockerignore
     ├── package.json            # NPM dependencies and scripts
-    ├── vite.config.ts          # Vite bundler config
+    ├── vite.config.ts          # Vite bundler & dev proxy config
     ├── tailwind.config.js      # Tailwind design tokens
-    ├── tsconfig.app.json       # TypeScript compiler options
+    ├── tsconfig.app.json       # Strict TypeScript compiler options
     ├── index.html              # HTML entry point
     └── src/
         ├── main.tsx            # React DOM root
-        ├── App.tsx             # Router, ProtectedRoute, layout wrapper
-        ├── index.css           # Global styles, CSS variables, animations
+        ├── App.tsx             # Router, ErrorBoundary, ProtectedRoute, layout wrapper
+        ├── index.css           # Global styles & Tailwind utilities
+        ├── types/
+        │   └── api.ts          # Shared API TypeScript interfaces & error extractor
         ├── context/
         │   └── AuthContext.tsx # JWT auth state, Axios instance, token refresh
         ├── components/
-        │   ├── Sidebar.tsx     # Navigation sidebar with route links
-        │   └── Header.tsx      # Top header with user info and notifications
+        │   ├── ErrorBoundary.tsx # Global UI error fallback
+        │   ├── Sidebar.tsx     # Responsive navigation drawer with route links
+        │   └── Header.tsx      # Top header with Ctrl+K quick search and notifications
         └── pages/
             ├── Login.tsx       # Login form with JWT auth
-            ├── Register.tsx    # Registration with role/dept selection
-            ├── Dashboard.tsx   # Global metrics, AI search, trending
-            ├── KnowledgeHub.tsx# Document upload, URL indexing, hybrid search
-            ├── GitQuery.tsx    # GitHub repo management and NL query
+            ├── Register.tsx    # Employee registration with department selection
+            ├── Dashboard.tsx   # Live metrics, AI search, trending posts
+            ├── KnowledgeHub.tsx# Document upload, URL indexing, DataBloom chunk inspector
+            ├── GitQuery.tsx    # Git repo management, code browser, and search
             ├── WikiQuery.tsx   # Confluence/wiki indexing and query
             ├── AIAssistant.tsx # Full SSE streaming chat with citations
-            ├── Contribute.tsx  # Document contribution submission & review
-            ├── Feed.tsx        # Community posts, upvotes, bookmarks
-            ├── Analytics.tsx   # Charts: query trends, coverage, dept breakdown
-            ├── AdminConsole.tsx# User management, RBAC, audit logs
-            └── Settings.tsx    # Profile, password, notification preferences
+            ├── Contribute.tsx  # Contribution submission & Team Lead/Admin review
+            ├── Feed.tsx        # Community posts, upvotes, persisted bookmarks, comments
+            ├── Analytics.tsx   # Charts: query trends, coverage gaps, dept breakdown
+            ├── AdminConsole.tsx# User management, RBAC, password resets, audit logs, reindex
+            └── Settings.tsx    # Profile, server AI engine status, change password
 ```
 
 ---
@@ -309,10 +320,10 @@ ReDoc: **`http://localhost:8000/redoc`**
 
 | Method | Endpoint | Auth | Description |
 |--------|----------|------|-------------|
-| `POST` | `/api/auth/register` | None | Register a new user |
+| `POST` | `/api/auth/register` | None | Register a new Employee account |
 | `POST` | `/api/auth/login` | None | Login, receive JWT access + refresh token |
 | `POST` | `/api/auth/refresh` | None | Refresh access token using refresh token |
-| `POST` | `/api/auth/reset-password` | None | Reset password by email |
+| `POST` | `/api/auth/change-password` | Bearer | Change current authenticated user's password |
 | `GET` | `/api/auth/me` | Bearer | Get current authenticated user profile |
 
 **Login Request Body:**
@@ -334,12 +345,13 @@ ReDoc: **`http://localhost:8000/redoc`**
 
 ---
 
-### 📊 Dashboard — `/api/dashboard`
+### 📊 Dashboard & Health — `/api/dashboard` & `/health`
 
 | Method | Endpoint | Auth | Description |
 |--------|----------|------|-------------|
-| `GET` | `/api/dashboard/metrics` | Bearer | Global platform metrics |
-| `GET` | `/api/dashboard/activity` | Bearer | Recent platform activity feed |
+| `GET` | `/health` | None | Service, database, and vector index health status |
+| `GET` | `/api/dashboard/metrics` | Bearer | Live platform metrics, activities, and trending items |
+| `GET` | `/api/dashboard/system-status` | Bearer | Embedding model, vector count, and LLM mode |
 
 ---
 
@@ -347,13 +359,13 @@ ReDoc: **`http://localhost:8000/redoc`**
 
 | Method | Endpoint | Auth | Description |
 |--------|----------|------|-------------|
-| `POST` | `/api/knowledge/upload` | Bearer | Upload PDF/DOCX/PPTX/TXT file for indexing |
-| `POST` | `/api/knowledge/add-url` | Bearer | Index a web URL |
-| `GET` | `/api/knowledge/search` | Bearer | Hybrid search (`?q=query&top_k=5`) |
-| `GET` | `/api/knowledge/list` | Bearer | List all indexed knowledge items |
-| `DELETE` | `/api/knowledge/delete/{id}` | Bearer | Remove a document and its chunks |
+| `POST` | `/api/knowledge/upload` | Bearer | Upload PDF/DOCX/PPTX/TXT/MD/HTML file (max 20 MB) |
+| `POST` | `/api/knowledge/index-url` | Bearer | Scrape and index a public web URL |
+| `GET` | `/api/knowledge/list` | Bearer | List permitted indexed knowledge items |
+| `GET` | `/api/knowledge/{doc_id}/chunks` | Bearer | Inspect DataBloom chunks for a document |
+| `DELETE` | `/api/knowledge/{doc_id}` | Bearer | Delete a document and its chunks (owner or Admin) |
 
-**Upload Request:** `multipart/form-data` with fields: `file`, `title`, `department`, `tags`, `permission`
+**Upload Request:** `multipart/form-data` with fields: `file`, `department`, `tags`, `permission`
 
 ---
 
@@ -361,11 +373,13 @@ ReDoc: **`http://localhost:8000/redoc`**
 
 | Method | Endpoint | Auth | Description |
 |--------|----------|------|-------------|
-| `POST` | `/api/git/add-repo` | Bearer | Clone and index a GitHub repository |
+| `POST` | `/api/git/connect` | Bearer | Connect, clone, and index a Git repository (`https://`, `ssh://`, or `demo://`) |
 | `GET` | `/api/git/list` | Bearer | List all connected repositories |
-| `POST` | `/api/git/query` | Bearer | Natural language query over a repo |
+| `POST` | `/api/git/{repo_id}/sync` | Bearer | Re-clone and re-index a repository |
+| `GET` | `/api/git/{repo_id}/tree` | Bearer | Retrieve directory tree for a ready repository |
+| `GET` | `/api/git/{repo_id}/file` | Bearer | Read file contents (`?path=...`) |
 
-**Add Repo Body:**
+**Connect Repo Body:**
 ```json
 {
   "name": "my-backend",
@@ -379,9 +393,9 @@ ReDoc: **`http://localhost:8000/redoc`**
 
 | Method | Endpoint | Auth | Description |
 |--------|----------|------|-------------|
-| `POST` | `/api/wiki/add-source` | Bearer | Scrape and index a wiki/Confluence URL |
+| `POST` | `/api/wiki/connect` | Bearer | Scrape and index a wiki/Confluence URL (or `demo://wiki`) |
 | `GET` | `/api/wiki/list` | Bearer | List all wiki sources |
-| `POST` | `/api/wiki/query` | Bearer | Natural language query over wiki sources |
+| `POST` | `/api/wiki/{wiki_id}/sync` | Bearer | Re-crawl and re-index a wiki source |
 
 ---
 
@@ -389,22 +403,20 @@ ReDoc: **`http://localhost:8000/redoc`**
 
 | Method | Endpoint | Auth | Description |
 |--------|----------|------|-------------|
-| `POST` | `/api/chat/query` | Bearer | RAG query with SSE streaming response |
+| `POST` | `/api/chat/query` | Bearer | Permission-aware hybrid RAG query returning JSON |
+| `POST` | `/api/chat/stream` | Bearer | Permission-aware hybrid RAG query streaming via SSE |
 
 **Request Body:**
 ```json
 {
-  "query": "How do I deploy the application?",
-  "conversation_history": [],
-  "top_k": 5
+  "query": "How do I deploy the application?"
 }
 ```
 
 **SSE Response Events:**
 ```
-data: {"type": "chunk", "content": "To deploy..."}
-data: {"type": "citations", "citations": [...]}
-data: {"type": "done", "confidence_score": 0.87}
+data: {"token": "From "}
+data: {"done": true, "confidence_score": 0.87, "citations": [...], "related_questions": [...]}
 ```
 
 ---
@@ -413,10 +425,9 @@ data: {"type": "done", "confidence_score": 0.87}
 
 | Method | Endpoint | Auth | Description |
 |--------|----------|------|-------------|
-| `POST` | `/api/contribute/submit` | Bearer | Submit a document for admin review |
-| `GET` | `/api/contribute/my` | Bearer | Get your own submissions |
-| `GET` | `/api/contribute/pending` | Admin | Get all pending submissions |
-| `PATCH` | `/api/contribute/review/{id}` | Admin | Approve or reject a submission |
+| `POST` | `/api/contribute/submit` | Bearer | Submit a resource for Team Lead / Admin review |
+| `GET` | `/api/contribute/list` | Bearer | List contributions (all for Team Lead/Admin, own for Employee) |
+| `POST` | `/api/contribute/{contrib_id}/review` | Team Lead / Admin | Approve, reject, or request changes |
 
 ---
 
@@ -424,12 +435,11 @@ data: {"type": "done", "confidence_score": 0.87}
 
 | Method | Endpoint | Auth | Description |
 |--------|----------|------|-------------|
-| `POST` | `/api/feed/posts` | Bearer | Create a new community post |
-| `GET` | `/api/feed/posts` | Bearer | List posts (filter: trending, bookmarks) |
-| `POST` | `/api/feed/posts/{id}/upvote` | Bearer | Toggle upvote on a post |
-| `POST` | `/api/feed/posts/{id}/bookmark` | Bearer | Toggle bookmark on a post |
-| `POST` | `/api/feed/posts/{id}/comments` | Bearer | Add a comment |
-| `GET` | `/api/feed/posts/{id}/comments` | Bearer | Get comments for a post |
+| `POST` | `/api/feed/post` | Bearer | Create a new community post |
+| `GET` | `/api/feed/posts` | Bearer | List posts with comments, vote state, and bookmark state |
+| `POST` | `/api/feed/posts/{post_id}/vote` | Bearer | Toggle upvote/downvote (`?vote_type=upvote\|downvote`) |
+| `POST` | `/api/feed/posts/{post_id}/bookmark` | Bearer | Toggle persistent bookmark on a post |
+| `POST` | `/api/feed/posts/{post_id}/comment` | Bearer | Add a comment |
 
 ---
 
@@ -437,9 +447,8 @@ data: {"type": "done", "confidence_score": 0.87}
 
 | Method | Endpoint | Auth | Description |
 |--------|----------|------|-------------|
-| `GET` | `/api/analytics/overview` | Bearer | Total queries, success rate, avg confidence |
-| `GET` | `/api/analytics/trends` | Bearer | Query volume by date (last 30 days) |
-| `GET` | `/api/analytics/coverage-gaps` | Bearer | Top unanswered/failed queries |
+| `GET` | `/api/analytics/summary` | Bearer | Total queries, success rate, avg latency, coverage gaps |
+| `GET` | `/api/analytics/searches-over-time` | Bearer | Daily search volume (last 7 days) |
 
 ---
 
@@ -448,10 +457,11 @@ data: {"type": "done", "confidence_score": 0.87}
 | Method | Endpoint | Auth | Description |
 |--------|----------|------|-------------|
 | `GET` | `/api/admin/users` | Admin | List all users |
-| `PATCH` | `/api/admin/users/{id}/toggle-active` | Admin | Activate/deactivate a user |
-| `PATCH` | `/api/admin/users/{id}/role` | Admin | Update user role |
+| `PUT` | `/api/admin/users/{user_id}/status` | Admin | Activate/deactivate a user (`?is_active=true\|false`) |
+| `PUT` | `/api/admin/users/{user_id}/role` | Admin | Update user role (`?role=...`) |
+| `POST` | `/api/admin/users/{user_id}/reset-password` | Admin | Reset a user's password |
 | `GET` | `/api/admin/audit-logs` | Admin | Full audit trail |
-| `GET` | `/api/admin/system-health` | Admin | DB, FAISS, model status |
+| `POST` | `/api/admin/reindex` | Admin | Rebuild FAISS index from live database chunks |
 
 ---
 
@@ -506,9 +516,7 @@ pip install -r requirements.txt
 
 ```bash
 cd frontend
-
-# Install Node dependencies (use --legacy-peer-deps for React 19 compatibility)
-npm install --legacy-peer-deps
+npm ci
 ```
 
 ---
@@ -538,22 +546,28 @@ All configuration is set via environment variables with sensible defaults for lo
 
 ### Backend (`backend/app/config.py`)
 
+See `.env.example` for the full list of variables:
+
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `JWT_SECRET_KEY` | `nexus-query-ai-super-secret-key-...` | JWT signing secret — **change in production!** |
-| `MYSQL_HOST` | `localhost` | MySQL host (use `db` in Docker) |
+| `APP_ENV` | `development` | `development`, `production`, or `test` |
+| `JWT_SECRET_KEY` | Dev-only placeholder | JWT signing secret (**required >= 32 chars in production**) |
+| `CORS_ORIGINS` | `http://localhost:3000,http://localhost:5173` | Comma-separated allowed CORS origins |
+| `ALLOW_SQLITE_FALLBACK` | `true` (dev) / `false` (prod) | Allow fallback to SQLite if MySQL is unreachable |
+| `DATABASE_URL` | *(empty)* | Optional explicit SQLAlchemy connection URL |
+| `MYSQL_HOST` | `localhost` | MySQL host (`db` in Docker) |
 | `MYSQL_PORT` | `3306` | MySQL port |
 | `MYSQL_USER` | `nexus_user` | MySQL username |
 | `MYSQL_PASSWORD` | `nexus_password` | MySQL password |
 | `MYSQL_DB` | `nexusquery_db` | MySQL database name |
 | `EMBEDDING_MODEL_NAME` | `all-MiniLM-L6-v2` | HuggingFace embedding model |
-| `CHUNK_SIZE` | `500` | Text chunk size in tokens |
+| `CHUNK_SIZE` | `500` | Text chunk size in characters |
 | `CHUNK_OVERLAP` | `100` | Overlap between consecutive chunks |
 | `OPENAI_API_KEY` | *(empty)* | Optional — enables OpenAI GPT synthesis |
+| `OPENAI_MODEL` | `gpt-4o-mini` | OpenAI model used when `OPENAI_API_KEY` is set |
+| `BOOTSTRAP_ADMIN` | `true` | Create default admin user on first startup if missing |
 | `DEFAULT_ADMIN_EMAIL` | `admin@nexusquery.ai` | Bootstrap admin email |
 | `DEFAULT_ADMIN_PASSWORD` | `admin123` | Bootstrap admin password |
-
-> If MySQL is unavailable, the backend **automatically falls back to SQLite** at `backend/data/nexusquery.db`.
 
 ---
 

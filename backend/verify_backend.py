@@ -3,131 +3,91 @@ import sys
 import time
 import requests
 
-# Set backend server base URL (assumes running locally)
-BASE_URL = "http://localhost:8000"
+BASE_URL = os.getenv("NEXUSQUERY_API_URL", "http://localhost:8000")
 
-def run_tests():
+
+def run_tests() -> int:
     print("---------------------------------------------")
     print("NexusQuery AI: Backend API Validation Suite")
     print("---------------------------------------------")
-    
-    # 1. Ping Backend status
-    try:
-        r = requests.get(f"{BASE_URL}/")
-        if r.status_code == 200:
-            print("[OK] API Gateway status check: ONLINE")
-        else:
-            print(f"[FAIL] API Gateway check: FAILED (status code: {r.status_code})")
-            return
-    except Exception as e:
-        print(f"[FAIL] Could not connect to API server at {BASE_URL}. Ensure it is running. Error: {e}")
-        return
 
-    # 2. Register a new user
+    try:
+        r = requests.get(f"{BASE_URL}/health", timeout=5)
+        if r.status_code == 200 and r.json().get("database") == "connected":
+            print(f"[OK] Health check: {r.json()}")
+        else:
+            print(f"[FAIL] Health check failed ({r.status_code}): {r.text}")
+            return 1
+    except Exception as exc:
+        print(f"[FAIL] Could not connect to {BASE_URL}: {exc}")
+        return 1
+
     username = f"tester_{int(time.time())}"
     email = f"{username}@nexusquery.ai"
     reg_payload = {
         "username": username,
         "email": email,
         "password": "testpassword123",
-        "role": "Admin",
-        "department": "Engineering"
+        "department": "Engineering",
     }
-    
-    try:
-        r = requests.post(f"{BASE_URL}/api/auth/register", json=reg_payload)
-        if r.status_code == 201:
-            print(f"[OK] User Registration: SUCCESS (username: {username})")
-        else:
-            print(f"[FAIL] User Registration: FAILED ({r.text})")
-            return
-    except Exception as e:
-        print(f"[FAIL] Registration request exception: {e}")
-        return
 
-    # 3. Log in user
-    login_payload = {
-        "username_or_email": email,
-        "password": "testpassword123"
-    }
-    token = None
-    try:
-        r = requests.post(f"{BASE_URL}/api/auth/login", json=login_payload)
-        if r.status_code == 200:
-            token = r.json().get("access_token")
-            print("[OK] User Authentication & JWT Issuance: SUCCESS")
-        else:
-            print(f"[FAIL] User Authentication: FAILED ({r.text})")
-            return
-    except Exception as e:
-        print(f"[FAIL] Login request exception: {e}")
-        return
+    r = requests.post(f"{BASE_URL}/api/auth/register", json=reg_payload, timeout=10)
+    if r.status_code == 201 and r.json().get("role") == "Employee":
+        print(f"[OK] User registration: {username} (role=Employee)")
+    else:
+        print(f"[FAIL] Registration failed ({r.status_code}): {r.text}")
+        return 1
 
-    # Header auth
+    r = requests.post(
+        f"{BASE_URL}/api/auth/login",
+        json={"username_or_email": email, "password": "testpassword123"},
+        timeout=10,
+    )
+    if r.status_code != 200:
+        print(f"[FAIL] Login failed: {r.text}")
+        return 1
+    token = r.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
+    print("[OK] JWT authentication succeeded")
 
-    # 4. Profile validation
-    try:
-        r = requests.get(f"{BASE_URL}/api/auth/me", headers=headers)
-        if r.status_code == 200 and r.json().get("email") == email:
-            print("[OK] User Profile retrieval (RBAC check): SUCCESS")
-        else:
-            print(f"[FAIL] User Profile check: FAILED ({r.text})")
-            return
-    except Exception as e:
-        print(f"[FAIL] Profile retrieval exception: {e}")
-        return
+    r = requests.get(f"{BASE_URL}/api/auth/me", headers=headers, timeout=10)
+    if r.status_code == 200 and r.json().get("email") == email:
+        print("[OK] Profile check succeeded")
+    else:
+        print(f"[FAIL] Profile check failed: {r.text}")
+        return 1
 
-    # 5. Index Web URL / Crawling Check
-    url_payload = {
-        "url": "https://example.com",
-        "title": "Example Standard website",
-        "department": "Operations",
-        "tags": "example,webpage",
-        "permission": "Public"
-    }
-    try:
-        r = requests.post(
-            f"{BASE_URL}/api/knowledge/index-url", 
-            headers=headers,
-            params=url_payload
-        )
-        if r.status_code == 200:
-            doc_id = r.json().get("id")
-            print(f"[OK] URL Scraper & AI Embedding Pipeline: SUCCESS (Doc ID: {doc_id})")
-        else:
-            print(f"[FAIL] URL indexing: FAILED ({r.text})")
-            return
-    except Exception as e:
-        print(f"[FAIL] URL indexing exception: {e}")
-        return
+    r = requests.post(
+        f"{BASE_URL}/api/knowledge/upload",
+        headers=headers,
+        data={"department": "Engineering", "tags": "validation", "permission": "Public"},
+        files={"file": ("validation_sample.txt", b"NexusQuery production validation document.", "text/plain")},
+        timeout=15,
+    )
+    if r.status_code == 201:
+        print(f"[OK] Knowledge upload & embedding succeeded (id={r.json()['id']})")
+    else:
+        print(f"[FAIL] Knowledge upload failed ({r.status_code}): {r.text}")
+        return 1
 
-    # 6. Run Search query
-    search_payload = {
-        "query": "What is example domain?"
-    }
-    try:
-        r = requests.post(
-            f"{BASE_URL}/api/chat/query",
-            headers=headers,
-            json=search_payload
-        )
-        if r.status_code == 200:
-            res = r.json()
-            citations_count = len(res.get("citations", []))
-            print(f"[OK] Hybrid Search Engine (BM25 + FAISS Vector): SUCCESS (Citations matches: {citations_count})")
-            print(f"  Confidence Score: {int(res.get('confidence_score', 0) * 100)}%")
-            print(f"  AI Citations-backed Answer preview:\n  > {res.get('answer')[:120]}...")
-        else:
-            print(f"[FAIL] Hybrid search query: FAILED ({r.text})")
-            return
-    except Exception as e:
-        print(f"[FAIL] Hybrid search exception: {e}")
-        return
+    r = requests.post(
+        f"{BASE_URL}/api/chat/query",
+        headers=headers,
+        json={"query": "NexusQuery production validation"},
+        timeout=15,
+    )
+    if r.status_code == 200:
+        res = r.json()
+        print(f"[OK] Hybrid search succeeded (citations={len(res.get('citations', []))})")
+    else:
+        print(f"[FAIL] Hybrid search failed ({r.status_code}): {r.text}")
+        return 1
 
     print("---------------------------------------------")
-    print("[OK] ALL AI PIPELINE AND AUTH API TESTS PASSED SUCCESSFULLY!")
+    print("[OK] ALL VALIDATION CHECKS PASSED!")
     print("---------------------------------------------")
+    return 0
+
 
 if __name__ == "__main__":
-    run_tests()
+    sys.exit(run_tests())

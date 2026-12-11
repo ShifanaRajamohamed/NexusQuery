@@ -1,175 +1,160 @@
+import datetime
+import logging
 import os
 import shutil
 import subprocess
-import logging
-import re
-from typing import List, Dict, Any
-from sqlalchemy.orm import Session
+from typing import Any, Dict, List, Optional, Tuple
 
 from app.config import DATA_DIR
-from app.models import KnowledgeItem, DocumentChunk, GitRepository
-from app.pipeline import embedding_model, faiss_manager, extract_metadata_from_chunk
-import numpy as np
+from app.database import SessionLocal
+from app.models import GitRepository, KnowledgeItem, Notification
+from app.pipeline import index_knowledge_chunks, validate_external_url
 
 logger = logging.getLogger(__name__)
 
 BINARY_EXTENSIONS = {
-    '.png', '.jpg', '.jpeg', '.gif', '.ico', '.pdf', '.zip', '.tar', '.gz', 
-    '.mp4', '.mp3', '.pdf', '.exe', '.dll', '.so', '.dylib', '.pyc', 
-    '.woff', '.woff2', '.eot', '.ttf', '.db', '.sqlite', '.faiss'
+    ".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".zip", ".tar", ".gz",
+    ".mp4", ".mp3", ".exe", ".dll", ".so", ".dylib", ".pyc", ".woff",
+    ".woff2", ".eot", ".ttf", ".db", ".sqlite", ".faiss", ".lock",
 }
 
 IGNORE_DIRS = {
-    '.git', 'node_modules', 'venv', '.venv', '__pycache__', 'dist', 'build', 
-    '.next', '.nuxt', 'out', '.idea', '.vscode'
+    ".git", "node_modules", "venv", ".venv", "__pycache__", "dist", "build",
+    ".next", ".nuxt", "out", ".idea", ".vscode",
 }
+
+MAX_FILE_BYTES = 512 * 1024
+
 
 def is_binary_file(filepath: str) -> bool:
     _, ext = os.path.splitext(filepath.lower())
     if ext in BINARY_EXTENSIONS:
         return True
-    # If no extension, try reading first block to check for binary signature
     try:
-        with open(filepath, 'rb') as f:
+        if os.path.getsize(filepath) > MAX_FILE_BYTES:
+            return True
+        with open(filepath, "rb") as f:
             chunk = f.read(1024)
-            if b'\x00' in chunk:
-                return True
-    except:
+            return b"\x00" in chunk
+    except OSError:
         return True
-    return False
 
-def generate_mock_repo_files(repo_path: str):
-    """Generates standard codebase mock files for testing repository queries."""
+
+def generate_demo_repo_files(repo_path: str) -> None:
+    """Creates sample codebase files strictly for explicit demo:// or mock:// repository URLs."""
     os.makedirs(repo_path, exist_ok=True)
-    
-    # 1. JWT auth.py file
-    auth_py_content = """# Auth service implementation using JWT tokens
-import jwt
-import datetime
-
-SECRET_KEY = "super_secret_key"
-ALGORITHM = "HS256"
-
-def generate_token(user_id: str, role: str) -> str:
-    # Generates access token
-    payload = {
-        "sub": user_id,
-        "role": role,
-        "exp": datetime.datetime.utcnow() + datetime.timedelta(hours=1)
+    files = {
+        "auth.py": (
+            "# Auth service using PyJWT\n"
+            "import datetime\n"
+            "import jwt\n\n"
+            "def generate_token(user_id: str, role: str, secret: str) -> str:\n"
+            "    payload = {\n"
+            "        'sub': user_id,\n"
+            "        'role': role,\n"
+            "        'exp': datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=1),\n"
+            "    }\n"
+            "    return jwt.encode(payload, secret, algorithm='HS256')\n"
+        ),
+        "models.py": (
+            "# SQLAlchemy domain models\n"
+            "from sqlalchemy import Column, Integer, String\n\n"
+            "class Product:\n"
+            "    __tablename__ = 'products'\n"
+            "    id = Column(Integer, primary_key=True)\n"
+            "    name = Column(String(100), nullable=False)\n"
+        ),
+        "README.md": (
+            "# Demo Repository\n"
+            "This sample repository demonstrates GitQuery code indexing, file tree browsing, and RAG search.\n"
+        ),
     }
-    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+    for filename, content in files.items():
+        with open(os.path.join(repo_path, filename), "w", encoding="utf-8") as f:
+            f.write(content)
 
-def verify_token(token: str) -> dict:
-    # Decrypts and validates the JWT token
-    try:
-        return jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-    except jwt.PyJWTError:
-        return None
-"""
-    # 2. Database models.py
-    models_py_content = """# Database schemas and SQLAlchemy tables
-from sqlalchemy import Column, Integer, String
-from database import Base
 
-class Product(Base):
-    __tablename__ = "products"
-    
-    id = Column(Integer, primary_key=True, index=True)
-    name = Column(String(100), nullable=False)
-    price = Column(Integer, default=0)
-    category = Column(String(50))
-"""
-    # 3. Payment router
-    payments_py_content = """# Payment routing endpoint
-from fastapi import APIRouter
-
-router = APIRouter()
-
-@router.post("/process")
-def process_payment(amount: float, card_number: str):
-    # Triggers Stripe payment transaction
-    print(f"Charging card ending in {card_number[-4:]} for ${amount}")
-    return {"status": "success", "transaction_id": "tx_982374982"}
-"""
-    # 4. Redis caching
-    redis_py_content = """# Redis caching helper
-import redis
-
-r = redis.Redis(host='localhost', port=6379, db=0)
-
-def set_cache(key: str, val: str, ttl: int = 3600):
-    r.setex(key, ttl, val)
-
-def get_cache(key: str) -> str:
-    return r.get(key)
-"""
-
-    with open(os.path.join(repo_path, "auth.py"), "w") as f:
-        f.write(auth_py_content)
-    with open(os.path.join(repo_path, "models.py"), "w") as f:
-        f.write(models_py_content)
-    with open(os.path.join(repo_path, "payments.py"), "w") as f:
-        f.write(payments_py_content)
-    with open(os.path.join(repo_path, "redis_helper.py"), "w") as f:
-        f.write(redis_py_content)
-
-def clone_and_index_repository(repo_id: int, db: Session):
-    repo = db.query(GitRepository).filter(GitRepository.id == repo_id).first()
-    if not repo:
-        logger.error(f"Repository with ID {repo_id} not found in DB.")
+def _create_notification(owner_id: Optional[int], title: str, message: str, db) -> None:
+    if owner_id is None:
         return
-
-    repo.status = "Cloning"
+    db.add(Notification(user_id=owner_id, title=title, message=message, type="git"))
     db.commit()
 
-    repo_dir = DATA_DIR / "git_clones" / str(repo.id)
-    if repo_dir.exists():
-        shutil.rmtree(repo_dir)
-    repo_dir.mkdir(parents=True, exist_ok=True)
 
-    success = False
-    
-    # Check if cloning a mock/example repository
-    if "example" in repo.clone_url or "mock" in repo.clone_url or not shutil.which("git"):
-        logger.info("Local git missing or mock repository URL supplied. Creating high-fidelity mock code files...")
-        generate_mock_repo_files(str(repo_dir))
-        success = True
-    else:
-        try:
-            logger.info(f"Cloning {repo.clone_url} to {repo_dir}")
-            # Run git clone command
-            result = subprocess.run(
-                ["git", "clone", "--depth", "1", repo.clone_url, str(repo_dir)],
-                capture_output=True, text=True, timeout=120
-            )
-            if result.returncode == 0:
-                success = True
-                logger.info("Cloning complete.")
-            else:
-                logger.warning(f"Git clone command failed: {result.stderr}. Generating fallback files...")
-                generate_mock_repo_files(str(repo_dir))
-                success = True
-        except Exception as e:
-            logger.error(f"Git clone error: {e}. Falling back to generating mock files...")
-            generate_mock_repo_files(str(repo_dir))
-            success = True
+def clone_and_index_repository(repo_id: int) -> None:
+    """Clones and indexes a Git repository in its own background DB session."""
+    db = SessionLocal()
+    try:
+        repo = db.query(GitRepository).filter(GitRepository.id == repo_id).first()
+        if not repo:
+            logger.error("Repository ID %s not found.", repo_id)
+            return
 
-    if not success:
-        repo.status = "Failed"
+        repo.status = "Cloning"
+        repo.error_message = None
         db.commit()
-        return
 
-    # Index files
-    repo.status = "Indexing"
-    db.commit()
+        repo_dir = DATA_DIR / "git_clones" / str(repo.id)
+        if repo_dir.exists():
+            shutil.rmtree(repo_dir)
+        repo_dir.mkdir(parents=True, exist_ok=True)
 
-    try:
-        # Create a KnowledgeItem parent for this repo
-        knowledge_item = db.query(KnowledgeItem).filter(
-            KnowledgeItem.type == "git",
-            KnowledgeItem.source_url == repo.clone_url
-        ).first()
+        is_demo = repo.clone_url.startswith(("demo://", "mock://"))
+        if is_demo:
+            generate_demo_repo_files(str(repo_dir))
+        else:
+            try:
+                validated_url = validate_external_url(repo.clone_url, allow_demo=False, allow_git_ssh=True)
+            except ValueError as exc:
+                repo.status = "Failed"
+                repo.error_message = str(exc)
+                db.commit()
+                _create_notification(repo.owner_id, f"Git sync failed: {repo.name}", str(exc), db)
+                return
 
+            if not shutil.which("git"):
+                msg = "git executable is not installed on the server."
+                repo.status = "Failed"
+                repo.error_message = msg
+                db.commit()
+                _create_notification(repo.owner_id, f"Git sync failed: {repo.name}", msg, db)
+                return
+
+            env = os.environ.copy()
+            env["GIT_TERMINAL_PROMPT"] = "0"
+            try:
+                result = subprocess.run(
+                    ["git", "clone", "--depth", "1", validated_url, str(repo_dir)],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    env=env,
+                )
+            except subprocess.TimeoutExpired:
+                msg = "Git clone timed out after 120 seconds."
+                repo.status = "Failed"
+                repo.error_message = msg
+                db.commit()
+                _create_notification(repo.owner_id, f"Git sync failed: {repo.name}", msg, db)
+                return
+
+            if result.returncode != 0:
+                err_detail = (result.stderr or result.stdout or "Unknown git clone failure").strip()[:500]
+                logger.warning("Git clone failed for %s: %s", repo.clone_url, err_detail)
+                repo.status = "Failed"
+                repo.error_message = err_detail
+                db.commit()
+                _create_notification(repo.owner_id, f"Git sync failed: {repo.name}", err_detail, db)
+                return
+
+        repo.status = "Indexing"
+        db.commit()
+
+        knowledge_item = (
+            db.query(KnowledgeItem)
+            .filter(KnowledgeItem.type == "git", KnowledgeItem.source_url == repo.clone_url)
+            .first()
+        )
         if not knowledge_item:
             knowledge_item = KnowledgeItem(
                 title=f"Git Repo: {repo.name}",
@@ -177,96 +162,82 @@ def clone_and_index_repository(repo_id: int, db: Session):
                 source_url=repo.clone_url,
                 department="Engineering",
                 tags="git,codebase",
+                owner_id=repo.owner_id,
                 version="1.0.0",
                 status="Approved",
-                permission="Public"
+                permission="Public",
             )
             db.add(knowledge_item)
             db.commit()
             db.refresh(knowledge_item)
 
-        # Walk repo_dir
-        chunks_to_create = []
+        chunk_entries: List[Tuple[str, Dict[str, Any], Optional[str]]] = []
         for root, dirs, files in os.walk(str(repo_dir)):
-            # Filter out ignored directories
             dirs[:] = [d for d in dirs if d not in IGNORE_DIRS]
-
             for file in files:
                 full_path = os.path.join(root, file)
                 if is_binary_file(full_path):
                     continue
 
-                rel_path = os.path.relpath(full_path, str(repo_dir))
+                rel_path = os.path.relpath(full_path, str(repo_dir)).replace("\\", "/")
                 try:
-                    with open(full_path, 'r', encoding='utf-8', errors='ignore') as f:
+                    with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
                         code_content = f.read()
+                except OSError as exc:
+                    logger.warning("Skipping unreadable file %s: %s", full_path, exc)
+                    continue
 
-                    if not code_content.strip():
-                        continue
+                if not code_content.strip():
+                    continue
 
-                    # Chunk code using standard function blocks or sizes
-                    # For code, split by lines or blocks
-                    file_chunks = []
-                    lines = code_content.split('\n')
-                    chunk_lines = []
-                    current_len = 0
-                    
-                    # Split logic for code: collect blocks of about 40 lines
-                    for line_idx, line in enumerate(lines):
-                        chunk_lines.append(line)
-                        current_len += len(line)
-                        if current_len >= 800 or len(chunk_lines) >= 40:
-                            file_chunks.append(("\n".join(chunk_lines), line_idx - len(chunk_lines) + 2))
-                            # Keep 5 lines overlap
-                            chunk_lines = chunk_lines[-5:]
-                            current_len = sum(len(l) for l in chunk_lines)
+                lines = code_content.split("\n")
+                chunk_lines: List[str] = []
+                current_len = 0
+                file_chunks: List[Tuple[str, int]] = []
 
-                    if chunk_lines:
-                        file_chunks.append(("\n".join(chunk_lines), len(lines) - len(chunk_lines) + 2))
+                for line_idx, line in enumerate(lines):
+                    chunk_lines.append(line)
+                    current_len += len(line)
+                    if current_len >= 800 or len(chunk_lines) >= 40:
+                        start_line = line_idx - len(chunk_lines) + 2
+                        file_chunks.append(("\n".join(chunk_lines), start_line))
+                        chunk_lines = chunk_lines[-5:]
+                        current_len = sum(len(item) for item in chunk_lines)
 
-                    for chunk_txt, start_line in file_chunks:
-                        metadata = {
-                            "file_path": rel_path,
-                            "start_line": start_line,
-                            "end_line": start_line + len(chunk_txt.split('\n')) - 1,
-                            "language": os.path.splitext(file)[1][1:]
-                        }
-                        
-                        # Generate chunk analytics
-                        meta_bloom = extract_metadata_from_chunk(chunk_txt, file)
-                        
-                        chunks_to_create.append((chunk_txt, metadata, meta_bloom))
+                if chunk_lines:
+                    start_line = max(1, len(lines) - len(chunk_lines) + 1)
+                    file_chunks.append(("\n".join(chunk_lines), start_line))
 
-                except Exception as e:
-                    logger.error(f"Error reading file {full_path}: {e}")
+                lang = os.path.splitext(file)[1][1:]
+                for chunk_txt, start_line in file_chunks:
+                    meta = {
+                        "file_path": rel_path,
+                        "start_line": start_line,
+                        "end_line": start_line + len(chunk_txt.split("\n")) - 1,
+                        "language": lang,
+                    }
+                    chunk_entries.append((chunk_txt, meta, "Engineering"))
 
-        if chunks_to_create:
-            # Embed all chunks
-            texts = [c[0] for c in chunks_to_create]
-            embeddings = embedding_model.encode(texts)
-            faiss_ids = faiss_manager.add_vectors(embeddings)
-
-            # Store in MySQL
-            for i, (chunk_txt, metadata, meta_bloom) in enumerate(chunks_to_create):
-                db_chunk = DocumentChunk(
-                    document_id=knowledge_item.id,
-                    content=chunk_txt,
-                    summary=meta_bloom["summary"],
-                    keywords=meta_bloom["keywords"],
-                    topic="Engineering",  # Code repos defaults to Engineering
-                    named_entities=meta_bloom["named_entities"],
-                    faiss_id=faiss_ids[i],
-                    metadata_json=json.dumps(metadata)
-                )
-                db.add(db_chunk)
-            db.commit()
-
+        total_added = index_knowledge_chunks(db, knowledge_item, chunk_entries)
         repo.status = "Ready"
-        repo.last_synced = datetime.datetime.utcnow()
+        repo.error_message = None
+        repo.last_synced = datetime.datetime.now(datetime.timezone.utc)
         db.commit()
-        logger.info(f"Indexed Git repository {repo.name} with {len(chunks_to_create)} chunks.")
 
-    except Exception as e:
-        logger.error(f"Error during repository indexing: {e}")
-        repo.status = "Failed"
-        db.commit()
+        _create_notification(
+            repo.owner_id,
+            f"Repository indexed: {repo.name}",
+            f"Indexed {total_added} code chunks from {repo.name}.",
+            db,
+        )
+        logger.info("Indexed Git repository %s (%d chunks)", repo.name, total_added)
+    except Exception as exc:
+        logger.exception("Error indexing repository %s: %s", repo_id, exc)
+        db.rollback()
+        repo = db.query(GitRepository).filter(GitRepository.id == repo_id).first()
+        if repo:
+            repo.status = "Failed"
+            repo.error_message = str(exc)[:500]
+            db.commit()
+    finally:
+        db.close()
